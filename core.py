@@ -145,7 +145,8 @@ def clear_all_data() -> dict:
         if d.exists():
             n = 0
             for f in d.iterdir():
-                if f.is_file():
+                # 只清操作清单（.jsonl），不误删用户放在 logs 目录下的其他文件
+                if f.is_file() and f.suffix.lower() == ".jsonl":
                     try:
                         f.unlink()
                         n += 1
@@ -224,11 +225,12 @@ def get_name_dt(filename: str) -> datetime | None:
         if m:
             try:
                 ts = int(m.group(1))
+                # 10 位秒 / 13 位毫秒时间戳均仅接受已知拍摄应用前缀，
+                # 避免订单号等普通数字串被误判为拍摄时间（与 README 描述一致）
+                if not filename.startswith(("mmexport", "wx_camera_")):
+                    continue
                 if ts >= 10**12:  # 13 位毫秒
                     ts //= 1000
-                elif not filename.startswith(("mmexport", "wx_camera_")):
-                    # 10 位秒级时间戳：仅接受已知拍摄应用前缀，避免普通数字串误判（二审 S2）
-                    continue
                 dt = datetime.fromtimestamp(ts)
                 # 合理性收紧：仅接受 2000-01-01 至当前时间之间（二审 S2：避免把普通数字串误判为拍摄时间）
                 if datetime(2000, 1, 1) <= dt <= datetime.now():
@@ -326,11 +328,22 @@ def _md5_file(path: Path, block_size: int = 64 * 1024) -> str:
     return h.hexdigest()
 
 
+def _is_hidden_dir(path: Path) -> bool:
+    """判断目录是否隐藏：Unix 点开头，或 Windows 隐藏属性。"""
+    if path.name.startswith("."):
+        return True
+    try:
+        return bool(getattr(os.stat(path), "st_file_attributes", 0) & 0x2)  # FILE_ATTRIBUTE_HIDDEN
+    except OSError:
+        return False
+
+
 def collect_files(source: Path, dest_root: Path, supported: set, recursive: bool,
-                  allow_all_extensions: bool = False):
+                  allow_all_extensions: bool = False, include_hidden_dirs: bool = False):
     """收集源文件夹下待处理的照片/视频文件。
     - recursive: True 时递归扫描所有子文件夹，并排除目标文件夹（防止把目标扫进来）
     - allow_all_extensions: True 时跳过扩展名白名单过滤，所有文件类型均可整理
+    - include_hidden_dirs: True 时连隐藏目录一并扫描（对应用户勾选「包含隐藏文件」）
     - 返回文件路径列表（递归时保留相对路径用于日志）
     """
     if not recursive:
@@ -341,14 +354,29 @@ def collect_files(source: Path, dest_root: Path, supported: set, recursive: bool
     dest_resolved = dest_root.resolve()
     for root, dirs, names in os.walk(source):
         root_path = Path(root)
-        # 目标文件夹在源目录内时，剪掉该分支（其下所有子目录一并排除），避免把已归类文件当源文件
-        dirs[:] = [d for d in dirs if (root_path / d).resolve() != dest_resolved]
+        # 目标文件夹在源目录内时，剪掉该分支（其下所有子目录一并排除），避免把已归类文件当源文件；
+        # 隐藏目录默认同样剪掉（Unix 点开头 / Windows 隐藏属性），勾选包含隐藏文件后才扫描
+        dirs[:] = [d for d in dirs
+                   if (include_hidden_dirs or not _is_hidden_dir(root_path / d))
+                   and (root_path / d).resolve() != dest_resolved]
         for name in names:
             p = root_path / name
             if p.is_file() and not p.is_symlink() \
                     and (allow_all_extensions or p.suffix.lower() in supported):
                 files.append(p)
     return files
+
+
+class TransferPartialError(OSError):
+    """跨盘移动的目标副本已原子就位、但源文件删除失败。
+
+    这类「半成功」必须入账：文件实际已在目标位置，不能既算失败又不给还原入口。
+    dest 属性记录已经写入的目标路径。
+    """
+
+    def __init__(self, message: str, dest: Path):
+        super().__init__(message)
+        self.dest = Path(dest)
 
 
 def _safe_transfer(src: Path, dest: Path, copy_mode: bool) -> None:
@@ -375,7 +403,8 @@ def _safe_transfer(src: Path, dest: Path, copy_mode: bool) -> None:
                 try:
                     src.unlink()
                 except OSError as e:
-                    raise OSError(f"Failed to remove source file: {src} ({e})") from e
+                    raise TransferPartialError(
+                        f"Failed to remove source file: {src} ({e})", dest) from e
     except Exception:
         if tmp is not None:
             try:
@@ -432,6 +461,7 @@ _EN_TEMPLATES = {
     "warn_scan_dirs": "[Warning] Failed to scan date folders: {err}",
     "summary": "Moved: {moved} | Copied: {copied} | Skipped: {skipped} | Failed: {failed}",
     "summary_duplicates": "Duplicates deleted: {duplicates}",
+    "summary_duplicates_dry": "Duplicates found: {duplicates}",
     "summary_dirs": "New date folders: {n}",
     "summary_hidden_trash": "Hidden: {hidden} | Trash: {trash}",
     "summary_exif": "EXIF: {exif} | Fallback: {fallback}",
@@ -447,6 +477,7 @@ _EN_TEMPLATES = {
     "skip_dst_missing": "[Skip] Destination file missing: {dst}",
     "skip_src_exists": "[Skip] Original file already exists: {src}",
     "restore_move_pre": "[Restore] Moved back: {dst} -> {src}",
+    "restore_delete_pre": "[Restore] Copied back: {dst} -> {src}",
     "err_restore": "[Error] Restore failed: {dst} -> {src} ({err})",
     "restore_rm_copy": "[Restore] Removed copy: {dst}",
     "err_rm_copy": "[Error] Remove copy failed: {dst} ({err})",
@@ -544,12 +575,13 @@ def organize(source_dir: str, dest_dir: str, dry_run: bool = False,
     - allow_all_extensions: True 时跳过扩展名白名单过滤，所有文件类型均可整理
     - delete_duplicates: True 时整理前递归扫描目标目录建立大小索引，源文件先比大小、
       命中同大小才计算 MD5（64KB 分块）比对；内容一致判定为重复：实际执行删除源文件并写入
-      操作清单（动作类型 delete，记录源路径与对应目标路径），--dry-run 仅报告不删除；
+      操作清单（动作类型 delete，记录源路径与对应目标路径，可从目标副本复制还原），--dry-run 仅报告不删除；
       命中重复时不再执行移动/复制（删除优先级最高）；统计新增 duplicates 计数
     - pre_scanned: 可选已扫描文件列表（Path 列表）；非 None 时跳过内部 collect_files，
       避免上层已扫描时二次扫描（评审 minor-5）。需保持与 collect_files 过滤语义一致。
-    - actions: 可选列表；非模拟运行时，每次移动/复制成功追加
-      {"type": "move"/"copy", "src": 原路径, "dst": 目标路径, "ok": True}，供保存操作清单与还原使用
+    - actions: 可选列表；非模拟运行时，每次移动/复制/删除重复成功追加
+      {"type": "move"/"copy"/"delete"/"move_partial", "src": 原路径, "dst": 目标路径, "ok": True}，
+      供保存操作清单与还原使用；move_partial 表示目标已就位但源文件删除失败
 
     返回 stats dict（moved/copied/skipped/failed/new_dirs/exif/fallback/...），
     含 skipped_files 列表字段（被跳过文件路径，skip_dup/skip_nodate/skip_in_place/hidden/trash 分支收集）。
@@ -559,7 +591,7 @@ def organize(source_dir: str, dest_dir: str, dry_run: bool = False,
     # 所有提前退出路径统一返回全 0 统计（键与正常路径一致），避免上层拿到 None（评审 #1）
     zero_stats = {"moved": 0, "copied": 0, "skipped": 0, "failed": 0, "new_dirs": set(), "exif": 0,
                   "fallback": 0, "skip_dup": 0, "skip_nodate": 0, "skip_in_place": 0,
-                  "hidden": 0, "trash": 0, "skip_exclude": 0, "duplicates": 0,
+                  "hidden": 0, "trash": 0, "skip_exclude": 0, "duplicates": 0, "partial": 0,
                   "by_ext": {}, "skipped_files": []}
     source = Path(source_dir)
     if not source.exists():
@@ -620,7 +652,9 @@ def organize(source_dir: str, dest_dir: str, dry_run: bool = False,
     exts |= {str(e).strip().lower() for e in (add_photo_exts or []) if str(e).strip()}
     exts -= {str(e).strip().lower() for e in (remove_photo_exts or []) if str(e).strip()}
     supported = exts | (set(VIDEO_EXTS) if include_video else set())
-    photos = pre_scanned if pre_scanned is not None else collect_files(source, dest_root, supported, recursive, allow_all_extensions)
+    photos = (pre_scanned if pre_scanned is not None
+              else collect_files(source, dest_root, supported, recursive,
+                                 allow_all_extensions, include_hidden_trash))
 
     # Pillow 未加载时给出显式警告（EXIF 会静默失效，必须让用户看见）
     if not HAS_PIL:
@@ -634,8 +668,23 @@ def organize(source_dir: str, dest_dir: str, dry_run: bool = False,
 
     stats = {"moved": 0, "copied": 0, "skipped": 0, "failed": 0, "new_dirs": set(), "exif": 0, "fallback": 0,
              "skip_dup": 0, "skip_nodate": 0, "skip_in_place": 0, "hidden": 0, "trash": 0,
-             "skip_exclude": 0, "duplicates": 0, "by_ext": {},
+             "skip_exclude": 0, "duplicates": 0, "partial": 0, "by_ext": {},
              "skipped_files": []}
+
+    def _transfer_or_record(src_path: Path, dst_path: Path, rel_name: str, is_copy: bool) -> bool:
+        """传输文件；跨盘「目标就位但源未删」的半成功以 move_partial 入账，其他异常继续上抛。"""
+        try:
+            _safe_transfer(src_path, dst_path, is_copy)
+            return True
+        except TransferPartialError as e:
+            stats["failed"] += 1
+            stats["partial"] += 1
+            log_func(_emit("log_line", {"tags": ["error"], "name": rel_name, "tail": f" ({e})"}))
+            if actions is not None:
+                actions.append({"type": "move_partial", "src": str(src_path),
+                                "dst": str(e.dest), "ok": True})
+            return False
+
     seen_names: dict[str, set] = {}  # date_str -> 已占用文件名集合（dry-run 也能量重名）
 
     # 跳过已有日期文件夹：仅原地整理（源=目标）时生效。
@@ -905,7 +954,8 @@ def organize(source_dir: str, dest_dir: str, dry_run: bool = False,
                             actions.append({"type": "plan_copy" if copy_mode else "plan_move",
                                             "src": str(p), "dst": str(dest_path), "ok": True})
                     else:
-                        _safe_transfer(p, dest_path, copy_mode)
+                        if not _transfer_or_record(p, dest_path, rel, copy_mode):
+                            continue
                         stats["copied" if copy_mode else "moved"] += 1
                         log_func(_emit("log_line", {"tags": ["rename"] + extra_tag,
                                                     "name": rel,
@@ -924,7 +974,8 @@ def organize(source_dir: str, dest_dir: str, dry_run: bool = False,
                     actions.append({"type": "plan_copy" if copy_mode else "plan_move",
                                     "src": str(p), "dst": str(dest_path), "ok": True})
             else:
-                _safe_transfer(p, dest_path, copy_mode)
+                if not _transfer_or_record(p, dest_path, rel, copy_mode):
+                    continue
                 stats["copied" if copy_mode else "moved"] += 1
                 occupied.add(p.name)
                 mode_tag = ["copy"] if copy_mode else ["move"]
@@ -943,6 +994,9 @@ def organize(source_dir: str, dest_dir: str, dry_run: bool = False,
     log_func(_emit("mode_header", {"mode": mode}))
     log_func(_emit("summary", {"moved": stats["moved"], "copied": stats["copied"],
                                "skipped": stats["skipped"], "failed": stats["failed"]}))
+    if stats["duplicates"]:
+        log_func(_emit("summary_duplicates_dry" if dry_run else "summary_duplicates",
+                       {"duplicates": stats["duplicates"]}))
     log_func(_emit("summary_dirs", {"n": len(stats["new_dirs"])}))
     if stats["hidden"] or stats["trash"]:
         log_func(_emit("summary_hidden_trash", {"hidden": stats["hidden"], "trash": stats["trash"]}))
@@ -1059,18 +1113,20 @@ def restore_from_log(stem: str, log_func=_default_log,
                      logs_dir: str | Path | None = None) -> dict:
     """根据日志的操作清单（.jsonl）还原变更。
 
-    - 移动模式：把当时移动成功的文件从目标位置移回原路径；
-    - 复制模式：删除当时复制产生的副本（原文件本就在源位置）。
+    - 移动模式（move）：把当时移动成功的文件从目标位置移回原路径；
+    - 跨盘半成功（move_partial）：同样把已就位的目标文件移回原路径（若原位置仍空）；
+    - 复制模式（copy）：删除当时复制产生的副本（原文件本就在源位置）；
+    - 删除重复（delete）：从对应目标副本复制回源路径，目标副本保留。
     安全策略：仅当目标文件仍存在且原位置已空出时执行，避免覆盖现有文件。
     - logs_dir: 可选日志目录；缺省走 get_logs_dir()（测试可注入临时目录，避免污染真实配置目录）。
-    返回统计: {"moved": n, "removed": n, "skipped": n, "missing": n, "error": item?}
+    返回统计: {"moved": n, "removed": n, "restored": n, "skipped": n, "missing": n, "error": item?}
     （error 为结构化消息 (code, params)，上层负责翻译展示）
     """
     d = Path(logs_dir) if logs_dir else get_logs_dir()
     jsonl_path = d / (stem + ".jsonl")
     if not jsonl_path.exists():
         return {"error": _emit("err_no_actions")}
-    stats = {"moved": 0, "removed": 0, "skipped": 0, "missing": 0}
+    stats = {"moved": 0, "removed": 0, "restored": 0, "skipped": 0, "missing": 0}
     try:
         with open(jsonl_path, "r", encoding="utf-8") as f:
             # 首行为会话元信息：记录源/目标目录，作为还原路径范围校验基准（二审 SEC1）
@@ -1104,7 +1160,7 @@ def restore_from_log(stem: str, log_func=_default_log,
                     stats["skipped"] += 1
                     log_func(_emit("warn_restore_skip_scope", {"src": str(src), "dst": str(dst)}))
                     continue
-                if typ == "move":
+                if typ in ("move", "move_partial"):
                     if not dst.exists():
                         stats["missing"] += 1
                         log_func(_emit("skip_dst_missing", {"dst": str(dst)}))
@@ -1133,6 +1189,24 @@ def restore_from_log(stem: str, log_func=_default_log,
                     else:
                         stats["missing"] += 1
                         log_func(_emit("skip_copy_missing", {"dst": str(dst)}))
+                elif typ == "delete":
+                    # 删除重复文件还原：从目标副本复制回原位置，目标副本保留（不删目标，避免二次数据丢失）
+                    if not dst.exists():
+                        stats["missing"] += 1
+                        log_func(_emit("skip_dst_missing", {"dst": str(dst)}))
+                        continue
+                    if src.exists():
+                        stats["skipped"] += 1
+                        log_func(_emit("skip_src_exists", {"src": str(src)}))
+                        continue
+                    try:
+                        src.parent.mkdir(parents=True, exist_ok=True)
+                        _safe_transfer(dst, src, copy_mode=True)
+                        stats["restored"] += 1
+                        log_func(_emit("restore_delete_pre", {"dst": str(dst), "src": str(src)}))
+                    except Exception as e:
+                        stats["skipped"] += 1
+                        log_func(_emit("err_restore", {"dst": str(dst), "src": str(src), "err": str(e)}))
     except OSError as e:
         return {"error": _emit("err_read_log", {"err": str(e)})}
     return stats
@@ -1151,6 +1225,7 @@ def _stats_to_meta(stats: dict) -> dict:
         "trash": int(stats.get("trash", 0)),
         "skip_exclude": int(stats.get("skip_exclude", 0)),
         "duplicates": int(stats.get("duplicates", 0)),
+        "partial": int(stats.get("partial", 0)),
         "exif": int(stats.get("exif", 0)),
         "fallback": int(stats.get("fallback", 0)),
         "by_ext": stats.get("by_ext") or {},

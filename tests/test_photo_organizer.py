@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """photo-organizer 核心函数单元测试（对应一审评审 #16）。
 
-覆盖：get_name_dt / _safe_transfer / restore_from_log / write_organize_log。
-运行：python -m unittest discover -s tests -v
+覆盖：get_name_dt / _safe_transfer / restore_from_log / write_organize_log / MCP 安全边界。
+运行：python tests/test_photo_organizer.py -v
+（Python 3.13 下 `python -m unittest discover -s tests` 可能报 Start directory is not importable）
 """
 import json
 import os
@@ -175,6 +176,36 @@ class TestRestoreFromLog(unittest.TestCase):
         self.assertEqual(stats["removed"], 1)
         self.assertFalse(dst.exists())
 
+    def test_restore_delete(self):
+        # 删除重复文件必须可还原：从目标副本复制回源路径，目标副本保留
+        src = self.src_dir / "d.jpg"
+        dst = self.dst_dir / "2026-01-01" / "d.jpg"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"data")
+        self._write_log("t_delete", [
+            {"type": "meta", "ok": False, "src": str(self.src_dir), "dest": str(self.dst_dir)},
+            {"type": "delete", "src": str(src), "dst": str(dst), "ok": True},
+        ])
+        stats = po.restore_from_log("t_delete")
+        self.assertEqual(stats["restored"], 1)
+        self.assertTrue(src.exists())
+        self.assertTrue(dst.exists())  # 目标副本保留，避免二次数据丢失
+
+    def test_restore_move_partial(self):
+        # 跨盘移动半成功（目标已就位、源未删）也必须能还原
+        src = self.src_dir / "e.jpg"
+        dst = self.dst_dir / "2026-01-01" / "e.jpg"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"data")
+        self._write_log("t_partial", [
+            {"type": "meta", "ok": False, "src": str(self.src_dir), "dest": str(self.dst_dir)},
+            {"type": "move_partial", "src": str(src), "dst": str(dst), "ok": True},
+        ])
+        stats = po.restore_from_log("t_partial")
+        self.assertEqual(stats["moved"], 1)
+        self.assertTrue(src.exists())
+        self.assertFalse(dst.exists())
+
     def test_missing_log(self):
         stats = po.restore_from_log("no_such")
         self.assertIn("error", stats)
@@ -262,6 +293,180 @@ class TestFileDt(unittest.TestCase):
 
     def _root(self):
         return Path(tempfile.mkdtemp(prefix="po_noexif_"))
+
+
+class TestTimestampPrefix(unittest.TestCase):
+    def test_13_digit_needs_known_prefix(self):
+        # 13 位数字与 10 位一样，仅接受已知拍摄前缀；订单号等不得误判
+        self.assertIsNone(po.get_name_dt("order_1785419041663.jpg"))
+        self.assertIsNone(po.get_name_dt("1785419041663.jpg"))
+        self.assertIsNotNone(po.get_name_dt("mmexport1785419041663.jpg"))
+
+
+class TestClearAllData(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="po_clear_"))
+        self.log_dir = self.tmp / "logs"
+        self.log_dir.mkdir()
+        self.cfg = self.tmp / "config.json"
+        self.cfg.write_text("{}", encoding="utf-8")
+        (self.log_dir / "a.jsonl").write_text("{}\n", encoding="utf-8")
+        (self.log_dir / "notes.txt").write_text("keep me", encoding="utf-8")
+        self._orig_dir, self._orig_file = core.get_config_dir, core.get_config_file
+        core.get_config_dir = lambda: self.tmp
+        core.get_config_file = lambda: self.cfg
+
+    def tearDown(self):
+        core.get_config_dir, core.get_config_file = self._orig_dir, self._orig_file
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_only_jsonl_removed(self):
+        result = core.clear_all_data()
+        self.assertTrue(result["config"])
+        self.assertEqual(result["logs"], 1)
+        self.assertFalse((self.log_dir / "a.jsonl").exists())
+        self.assertTrue((self.log_dir / "notes.txt").exists())
+
+
+class TestCollectFilesHiddenDirs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="po_walk_"))
+        self.src = self.tmp / "src"
+        self.dst = self.tmp / "dst"
+        (self.src / ".hidden").mkdir(parents=True)
+        (self.src / "normal").mkdir()
+        self.dst.mkdir()
+        (self.src / ".hidden" / "IMG_20260806_144736.jpg").write_bytes(b"x")
+        (self.src / "normal" / "IMG_20260807_144736.jpg").write_bytes(b"x")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_hidden_dir_skipped_by_default(self):
+        found = core.collect_files(self.src, self.dst, core.BASE_PHOTO_EXTS, True)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].parent.name, "normal")
+        with_hidden = core.collect_files(self.src, self.dst, core.BASE_PHOTO_EXTS, True, False, True)
+        self.assertEqual(len(with_hidden), 2)
+
+
+class TestSummaryAndI18n(unittest.TestCase):
+    def test_summary_duplicates_emitted(self):
+        tmp = Path(tempfile.mkdtemp(prefix="po_dup_"))
+        try:
+            src, dst = tmp / "src", tmp / "dst"
+            src.mkdir()
+            (dst / "2026-01-01").mkdir(parents=True)
+            (src / "IMG_20260806_144736.jpg").write_bytes(b"same")
+            (dst / "2026-01-01" / "IMG_20260806_144736.jpg").write_bytes(b"same")
+            codes = []
+            stats = po.organize(str(src), str(dst), dry_run=True, delete_duplicates=True,
+                                log_func=lambda item: codes.append(item[0]))
+            self.assertEqual(stats["duplicates"], 1)
+            self.assertIn("summary_duplicates_dry", codes)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_missing_i18n_keys_now_rendered(self):
+        for lang in ("zh", "en"):
+            po._set_language(lang)
+            for code, params in (
+                ("bad_group", {"level": "XYZ"}),
+                ("fmt_time", {"label": "date_fmt", "fmt": "%H"}),
+                ("warn_group_need", {}),
+                ("bad_regex", {"err": "oops"}),
+            ):
+                text = po._render_core_msg((code, params))
+                self.assertNotEqual(text, code, (lang, code))
+                self.assertNotIn(f"[{code}]", text, (lang, code))
+        po._set_language("zh")
+
+
+class TestPartialTransferRecording(unittest.TestCase):
+    def test_partial_transfer_enters_action_log(self):
+        tmp = Path(tempfile.mkdtemp(prefix="po_partial_"))
+        try:
+            src, dst = tmp / "src", tmp / "dst"
+            src.mkdir()
+            dst.mkdir()
+            (src / "IMG_20260806_144736.jpg").write_bytes(b"x")
+            orig = core._safe_transfer
+
+            def _fake_transfer(s, d, copy_mode):
+                # 模拟跨盘移动：目标已就位、源删除失败
+                raise core.TransferPartialError("source remove failed", Path(d))
+
+            core._safe_transfer = _fake_transfer
+            actions, items = [], []
+            try:
+                stats = po.organize(str(src), str(dst), actions=actions,
+                                    log_func=lambda item: items.append(item))
+            finally:
+                core._safe_transfer = orig
+            self.assertEqual(stats["partial"], 1)
+            self.assertEqual(stats["failed"], 1)
+            self.assertEqual(actions[0]["type"], "move_partial")
+            self.assertTrue(any(code == "log_line" and "error" in (params.get("tags") or [])
+                                for code, params in items))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestMcpSafety(unittest.TestCase):
+    def setUp(self):
+        import mcp_server
+        self.ms = mcp_server
+        self.tmp = Path(tempfile.mkdtemp(prefix="po_mcp_"))
+        self.allowed = self.tmp / "allowed"
+        self.src = self.allowed / "src"
+        self.dst = self.allowed / "dst"
+        for d in (self.src, self.dst, self.tmp / "outside", self.tmp / "logs"):
+            d.mkdir(parents=True, exist_ok=True)
+        self.log_dir = self.tmp / "logs"
+        self._orig_logs, self._orig_cfg = self.ms.get_logs_dir, self.ms._effective_config
+        self.ms.get_logs_dir = lambda: self.log_dir
+        self.ms._effective_config = lambda: {"allowed_roots": [self.allowed], "max_files_per_run": 5000}
+
+    def tearDown(self):
+        self.ms.get_logs_dir, self.ms._effective_config = self._orig_logs, self._orig_cfg
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_log(self, stem, meta_src, meta_dst, typ, act_src, act_dst):
+        recs = [
+            {"type": "meta", "ok": False, "src": str(meta_src), "dest": str(meta_dst)},
+            {"type": typ, "src": str(act_src), "dst": str(act_dst), "ok": True},
+        ]
+        (self.log_dir / f"{stem}.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+    def test_revert_requires_token_and_allowlist(self):
+        self._write_log("ok", self.src, self.dst, "move",
+                        self.src / "a.jpg", self.dst / "a.jpg")
+        preview = self.ms.revert_changes("ok", dry_run=True)
+        self.assertTrue(preview["ok"])
+        token = preview["confirm_token"]
+        self.assertEqual(self.ms.revert_changes("ok", dry_run=False)["error"],
+                         self.ms.CONFIRM_TOKEN_MISMATCH)
+        (self.dst / "a.jpg").write_bytes(b"data")
+        done = self.ms.revert_changes("ok", dry_run=False, confirm_token=token)
+        self.assertTrue(done["ok"])
+        self.assertEqual(done["moved"], 1)
+        self.assertTrue((self.src / "a.jpg").exists())
+
+        outside = self.tmp / "outside"
+        self._write_log("bad", outside, outside, "move", outside / "a.jpg", outside / "b.jpg")
+        self.assertEqual(self.ms.revert_changes("bad", dry_run=True)["error"],
+                         self.ms.PATH_NOT_ALLOWED)
+
+    def test_preview_execute_extension_consistency(self):
+        (self.src / "IMG_20260806_144736.avif").write_bytes(b"x")
+        (self.src / "IMG_20260807_144736.jpg").write_bytes(b"x")
+        default_plan = self.ms.preview_organize(str(self.src), str(self.dst))
+        self.assertTrue(default_plan["ok"])
+        self.assertEqual(default_plan["total"], 1)  # 默认基础集不含 .avif
+        custom_plan = self.ms.preview_organize(str(self.src), str(self.dst), photo_exts=[".avif"])
+        self.assertEqual(custom_plan["total"], 1)
+        self.assertEqual(custom_plan["plan"][0]["src"], str(self.src / "IMG_20260806_144736.avif"))
 
 
 if __name__ == "__main__":

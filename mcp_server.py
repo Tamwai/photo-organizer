@@ -32,14 +32,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import FastMCP  # mcp 1.x
+except ImportError:  # mcp 2.x 将 FastMCP 改名 MCPServer，API 兼容
+    from mcp.server.mcpserver import MCPServer as FastMCP
 
 from core import (
     APP_NAME,
     DATE_FMT,
     DEFAULT_LOG_KEEP,
     INCLUDE_VIDEO,
-    PHOTO_EXTS,
+    BASE_PHOTO_EXTS,
     VIDEO_EXTS,
     collect_files,
     get_config_dir,
@@ -51,7 +54,7 @@ from core import (
     write_organize_log,
 )
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 MAX_FILES_PER_RUN_DEFAULT = 5000
 
 # ---- 固定错误码 ----
@@ -209,6 +212,53 @@ def _log_stem(name: str) -> Optional[str]:
     return stem if _LOG_NAME_RE.match(stem) else None
 
 
+def _revert_plan(stem: str) -> dict:
+    """解析操作清单并校验还原路径：会话目录与每条动作都必须在当前白名单内。
+
+    返回 {"ok": True, "plan": [...], "token": ..., "count": n}；拒绝时返回错误码。
+    token 基于还原动作的稳定序列化，清单内容一变令牌即失效。
+    """
+    p = get_logs_dir() / f"{stem}.jsonl"
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except OSError as e:
+        return {"ok": False, "error": IO_ERROR, "message": str(e)}
+    meta = {}
+    raw_actions = []
+    try:
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if rec.get("type") == "meta":
+                meta = rec
+            elif rec.get("ok") and rec.get("type") in ("move", "move_partial", "copy", "delete"):
+                raw_actions.append(rec)
+    except (ValueError, OSError) as e:
+        return {"ok": False, "error": IO_ERROR, "message": str(e)}
+
+    def _allowed(raw) -> bool:
+        if not raw or not isinstance(raw, str):
+            return False
+        q = Path(raw)
+        return q.is_absolute() and _in_allowlist(q)
+
+    # GUI 支持从任意文件导入日志：还原前必须重新校验会话根目录与每条动作路径
+    if not _allowed(meta.get("src")) or not _allowed(meta.get("dest")):
+        return {"ok": False, "error": PATH_NOT_ALLOWED,
+                "message": "log session folders are outside the configured allowlist"}
+    plan = []
+    for rec in raw_actions:
+        src, dst = rec.get("src"), rec.get("dst")
+        if not _allowed(src) or not _allowed(dst):
+            return {"ok": False, "error": PATH_NOT_ALLOWED,
+                    "message": f"log action path outside allowlist: {src} -> {dst}"}
+        plan.append({"type": rec["type"], "src": str(src), "dst": str(dst)})
+    return {"ok": True, "meta": meta, "plan": plan,
+            "token": _confirm_token(plan), "count": len(plan)}
+
+
 def _public_stats(stats: dict) -> dict:
     """stats 转 JSON 安全结构（set 转 len、dict 保留），供 MCP 返回。"""
     out = {}
@@ -242,7 +292,10 @@ def _build_plan(source: str, dest: str, recursive: bool, include_video: bool,
     # 预扫文件数用于 max_files 上限校验（organize 内部不检查上限）
     src = Path(source)
     dst = Path(dest)
-    supported: set = set(photo_exts) if photo_exts else set(PHOTO_EXTS)
+    # 预览扫描与执行必须共用同一份扩展名集合：核心 organize 缺省回退 BASE_PHOTO_EXTS，
+    # 这里也必须以基础集为缺省，否则扩展格式会出现在预览里却在执行时被跳过
+    photo_set: set = set(photo_exts) if photo_exts else set(BASE_PHOTO_EXTS)
+    supported: set = set(photo_set)
     if include_video:
         supported |= set(VIDEO_EXTS)
     try:
@@ -273,7 +326,7 @@ def _build_plan(source: str, dest: str, recursive: bool, include_video: bool,
             date_fmt=date_format,
             group_levels=glevel,
             skip_existing_date_folders=skip_inplace,
-            photo_exts=set(photo_exts) if photo_exts else None,
+            photo_exts=photo_set,
             include_hidden_trash=False,
             log_func=lambda item: None,
             actions=actions,
@@ -395,7 +448,7 @@ def organize_photos(
             date_fmt=date_format,
             group_levels=glevel,
             skip_existing_date_folders=skip_inplace,
-            photo_exts=set(photo_exts) if photo_exts else None,
+            photo_exts=set(photo_exts) if photo_exts else set(BASE_PHOTO_EXTS),
             include_hidden_trash=False,
             log_func=_log,
             actions=actions,
@@ -500,12 +553,17 @@ def show_log(name: str) -> dict:
 
 
 @mcp.tool()
-def revert_changes(name: str, dry_run: bool = True) -> dict:
-    """按操作清单还原一次整理。默认 dry_run=True 仅预览统计；False 实际还原（不覆盖已有文件）。
+def revert_changes(name: str, dry_run: bool = True,
+                   confirm_token: Optional[str] = None) -> dict:
+    """按操作清单还原一次整理（默认 dry_run=True 仅预览；False 实际还原，不覆盖已有文件）。
+
+    安全约束：先校验清单记录的会话目录与每条动作路径都位于当前白名单内，
+    再校验 confirm_token 与本次还原计划一致；两步都通过才执行还原。
 
     Args:
         name: 日志名（stem，可带 .jsonl）。
-        dry_run: True 预览（解析清单统计）；False 执行还原。
+        dry_run: True 预览并返回 confirm_token；False 执行还原。
+        confirm_token: 来自 dry_run 预览的令牌；dry_run=False 时必填且必须匹配。
     """
     stem = _log_stem(name)
     if stem is None:
@@ -514,22 +572,28 @@ def revert_changes(name: str, dry_run: bool = True) -> dict:
     if not p.exists():
         return {"ok": False, "error": NOT_FOUND, "message": f"log not found: {stem}"}
 
+    rp = _revert_plan(stem)
+    if not rp["ok"]:
+        return {"ok": False, "error": rp["error"], "message": rp.get("message", "")}
+
+    counts: dict[str, int] = {}
+    for rec in rp["plan"]:
+        counts[rec["type"]] = counts.get(rec["type"], 0) + 1
     if dry_run:
-        move_count = copy_count = 0
-        try:
-            for line in p.read_text(encoding="utf-8").splitlines():
-                rec = json.loads(line)
-                if rec.get("type") == "move":
-                    move_count += 1
-                elif rec.get("type") == "copy":
-                    copy_count += 1
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": IO_ERROR, "message": str(e)}
-        return {"ok": True, "dry_run": True, "name": stem, "move_count": move_count, "copy_count": copy_count,
-                "total": move_count + copy_count}
+        return {"ok": True, "dry_run": True, "name": stem,
+                "confirm_token": rp["token"],
+                "move_count": counts.get("move", 0),
+                "copy_count": counts.get("copy", 0),
+                "delete_count": counts.get("delete", 0),
+                "move_partial_count": counts.get("move_partial", 0),
+                "total": rp["count"]}
+
+    if not confirm_token or confirm_token != rp["token"]:
+        return {"ok": False, "error": CONFIRM_TOKEN_MISMATCH,
+                "message": "confirm_token does not match current log"}
 
     try:
-        stats = restore_from_log(stem)
+        stats = restore_from_log(stem, logs_dir=get_logs_dir())
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": IO_ERROR, "message": str(e)}
     if isinstance(stats, dict) and stats.get("error"):
@@ -540,6 +604,7 @@ def revert_changes(name: str, dry_run: bool = True) -> dict:
     return {"ok": True, "dry_run": False, "name": stem,
             "moved": int(stats.get("moved", 0)),
             "removed": int(stats.get("removed", 0)),
+            "restored": int(stats.get("restored", 0)),
             "skipped": int(stats.get("skipped", 0)),
             "missing": int(stats.get("missing", 0))}
 

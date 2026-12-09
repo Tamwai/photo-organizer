@@ -2,7 +2,7 @@
   "$schema": "https://registry.modelcontextprotocol.io/schema/2025-06-18/server.json",
   "namespace": "io.github.tamwai",
   "name": "photo-organizer",
-  "version": "0.3.0",
+  "version": "0.4.1",
   "description": "MCP server that organizes photos and videos by date with a safe preview + confirm workflow, whitelist-based access control, and revert support.",
   "publisher": "Tamwai",
   "license": "MIT",
@@ -76,12 +76,13 @@
     },
     {
       "name": "revert_changes",
-      "description": "按操作清单还原一次整理。默认 dry_run=True 仅预览统计；False 实际还原（不覆盖已有文件）。",
+      "description": "按操作清单还原一次整理。默认 dry_run=True 仅预览统计并返回 confirm_token；False 实际还原（不覆盖已有文件），必须传入匹配的 confirm_token，且清单路径全部在白名单内。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "name": { "type": "string", "description": "日志名（stem，可带 .jsonl）" },
-          "dry_run": { "type": "boolean", "description": "True 预览；False 执行还原", "default": true }
+          "dry_run": { "type": "boolean", "description": "True 预览并返回 confirm_token；False 执行还原", "default": true },
+          "confirm_token": { "type": "string", "description": "来自 dry_run 预览的令牌；dry_run=False 时必填且必须匹配", "default": null }
         },
         "required": ["name"]
       }
@@ -97,7 +98,7 @@
       "description": "所有 source/dest 路径必须位于白名单根目录之下（启动参数 --allow > mcp_config.json > 默认 ~/Pictures；白名单为运行时配置，见 README「MCP 接入」）；系统目录禁区（Windows: C:\\Windows 等；POSIX: /etc 等）一律拒绝；dest 必须已存在，禁止自动创建目录；MCP 模式不支持原地整理（source 与 dest 相同或其子目录时返回 DEST_IN_SOURCE，原地整理请使用 CLI/GUI）。",
       "no_network_access": true,
       "destructive_actions": {
-        "moves_deletes": "organize_photos 与 revert_changes 默认 dry_run=True，实际执行必须传入与当前 plan 匹配的 confirm_token（SHA256），防止预览与执行不一致。",
+        "moves_deletes": "organize_photos 与 revert_changes 默认 dry_run=True，实际执行必须传入与当前 plan / 还原清单匹配的 confirm_token（SHA256），防止预览与执行不一致；revert_changes 执行前还会重新校验清单中会话目录与每条动作路径是否位于当前白名单。",
         "backup": "组织前可通过 copy=True 复制模式保留原文件；还原基于 .jsonl 操作清单，不覆盖已有文件。"
       }
     }

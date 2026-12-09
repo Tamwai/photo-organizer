@@ -25,7 +25,7 @@
 """
 import sys
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 import os
 import re
@@ -53,21 +53,12 @@ else:  # 源码运行
     BASE_DIR = Path(__file__).resolve().parent
 SOURCE_DIR = str(BASE_DIR)  # 源文件夹：从中读取照片（默认程序所在目录）
 DEST_DIR = str(BASE_DIR)    # 目标文件夹：照片按日期归类到此处（默认程序所在目录）
-DATE_FMT = "%Y-%m-%d"  # 日期文件夹格式（如 2026-07-12）
-# 基础图片格式（默认勾选整理的 9 种）
-BASE_PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".webp", ".heic", ".heif"}
-# 扩展图片格式（可选勾选，Pillow 可直接读取）
-EXTRA_PHOTO_EXTS = {".avif", ".jfif", ".jpe", ".ico", ".jxl", ".psd", ".tga",
-                    ".pcx", ".ppm", ".pgm", ".pbm", ".jp2"}
-PHOTO_EXTS = set(BASE_PHOTO_EXTS) | set(EXTRA_PHOTO_EXTS)
-VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v", ".3gp", ".ts", ".mts"}
-INCLUDE_VIDEO = True  # 是否同时整理视频
-
-
+# 常量统一由 core.py 提供，界面层不再重复定义（避免两处漂移）
 
 
 # ========== 核心逻辑导入（MCP 化第一阶段：核心逻辑已拆分至 core.py，纯逻辑无 GUI 依赖） ==========
-from core import (APP_NAME, DEFAULT_LOG_KEEP, _tag_pad, _clamp_log_keep,
+from core import (APP_NAME, DATE_FMT, BASE_PHOTO_EXTS, EXTRA_PHOTO_EXTS, PHOTO_EXTS,
+                  VIDEO_EXTS, INCLUDE_VIDEO, DEFAULT_LOG_KEEP, _tag_pad, _clamp_log_keep,
                   get_config_dir, ensure_config_dir, get_config_file,
                   load_config, save_config, reset_config, clear_all_data,
                   get_exif_dt, get_exif_date, get_name_dt, get_name_date,
@@ -377,6 +368,10 @@ STRINGS = {
         "log_dest_created": "[信息] 目标文件夹不存在，已自动创建: ",
         "err_dest_create": "[错误] 目标文件夹创建失败: ",
         "err_bad_fmt": "[错误] 日期格式无效: ",
+        "err_bad_group": "[错误] 分组层级无效: ",
+        "err_fmt_time": "[错误] 日期格式中不允许时间指令: ",
+        "warn_group_need": "[提示] 分组模式下的日期文件夹需要分组层级才生效，已忽略该选项",
+        "bad_regex": "[错误] 排除规则正则无效: ",
         "warn_pil_pre": "[警告] Pillow 未加载成功（原因: ",
         "unknown_err": "未知错误",
         "warn_pil_post": "），无法读取 EXIF 拍摄时间，将改用文件名/文件时间兜底判定。请安装或修复 Pillow（pip install pillow）后 EXIF 判定才可用。",
@@ -402,6 +397,7 @@ STRINGS = {
         "sum_hidden_pre": "扫描到隐藏文件 ",
         "sum_trash_sep": " 个 | .trashed 文件 ",
         "sum_duplicates_pre": "删除重复: ",
+        "sum_dup_dry_pre": "发现重复: ",
         "sum_exif": "EXIF 判定: ",
         "sum_fallback_sep": " 张 | 兜底判定: ",
         "detail_title": "\n处理明细:",
@@ -434,6 +430,7 @@ STRINGS = {
         "log_rollback_start": "[日志] 开始还原: ",
         "rollback_done_pre": "还原完成: 移回 ",
         "rollback_done_rm_sep": " 个 | 删除副本 ",
+        "rollback_done_restore_sep": " 个 | 恢复重复 ",
         "rollback_done_skip_sep": " 个 | 跳过 ",
         "rollback_done_missing_sep": " 个 | 目标文件已不存在 ",
         "clear_confirm_pre": "将删除 logs 目录下的全部 ",
@@ -450,6 +447,7 @@ STRINGS = {
         "skip_dst_missing": "[跳过] 目标文件已不存在: ",
         "skip_src_exists": "[跳过] 原位置已有文件，避免覆盖: ",
         "restore_move_pre": "[还原] ",
+        "restore_delete_pre": "[还原] 从副本复制回: ",
         "err_restore": "[错误] 还原失败: ",
         "err_move_src_rm": "[错误] 跨盘移动失败：目标已写入但无法删除源文件: ",
         "err_worker_crash": "[错误] 整理过程异常: ",
@@ -686,6 +684,10 @@ STRINGS = {
         "log_dest_created": "[Info] Target folder did not exist; created automatically: ",
         "err_dest_create": "[Error] Failed to create target folder: ",
         "err_bad_fmt": "[Error] Invalid date format: ",
+        "err_bad_group": "[Error] Invalid group level: ",
+        "err_fmt_time": "[Error] Time directive not allowed in date format: ",
+        "warn_group_need": "[Info] Date folder inside group requires group levels; ignored",
+        "bad_regex": "[Error] Invalid exclude regex: ",
         "warn_pil_pre": "[Warning] Pillow failed to load (reason: ",
         "unknown_err": "unknown error",
         "warn_pil_post": "), EXIF capture time cannot be read; falling back to filename/file time. Install or fix Pillow (pip install pillow) to enable EXIF detection.",
@@ -711,6 +713,7 @@ STRINGS = {
         "sum_hidden_pre": "Hidden files found: ",
         "sum_trash_sep": " | .trashed files: ",
         "sum_duplicates_pre": "Deleted duplicates: ",
+        "sum_dup_dry_pre": "Duplicates found: ",
         "sum_exif": "EXIF: ",
         "sum_fallback_sep": " | Fallback: ",
         "detail_title": "\nDetails:",
@@ -743,6 +746,7 @@ STRINGS = {
         "log_rollback_start": "[Log] Start rollback: ",
         "rollback_done_pre": "Rollback complete: moved back ",
         "rollback_done_rm_sep": " | deleted copies ",
+        "rollback_done_restore_sep": " | restored duplicates ",
         "rollback_done_skip_sep": " | skipped ",
         "rollback_done_missing_sep": " | target files missing ",
         "clear_confirm_pre": "This will delete all ",
@@ -759,6 +763,7 @@ STRINGS = {
         "skip_dst_missing": "[Skip] Target file no longer exists: ",
         "skip_src_exists": "[Skip] Original location already has a file; avoiding overwrite: ",
         "restore_move_pre": "[Restore] ",
+        "restore_delete_pre": "[Restore] Copied back from duplicate: ",
         "err_restore": "[Error] Rollback failed: ",
         "err_move_src_rm": "[Error] Cross-drive move failed: target written but source could not be removed: ",
         "err_worker_crash": "[Error] Organizing process crashed: ",
@@ -915,8 +920,9 @@ def _render_core_msg(item) -> str:
         return f"{_t('sum_hidden_pre')}{params['hidden']}{_t('sum_trash_sep')}{params['trash']}{_t('unit_ge')}"
     if code == "summary_exif":
         return f"{_t('sum_exif')}{params['exif']}{_t('sum_fallback_sep')}{params['fallback']}{_t('unit_zhang')}"
-    if code == "summary_duplicates":
-        return f"{_t('sum_duplicates_pre')}{params['duplicates']}{_t('unit_zhang')}"
+    if code in ("summary_duplicates", "summary_duplicates_dry"):
+        key = "sum_dup_dry_pre" if code == "summary_duplicates_dry" else "sum_duplicates_pre"
+        return f"{_t(key)}{params['duplicates']}{_t('unit_zhang')}"
     if code == "detail_imgs":
         return f"{_t('detail_imgs_pre')}{params['total']}{_t('detail_exif_sep')}{params['exif']}{_t('detail_fallback_sep')}{params['fallback']})"
     if code == "detail_videos":
@@ -951,6 +957,8 @@ def _render_core_msg(item) -> str:
         return f"{_t('err_dest_not_dir')}{params['path']}"
     if code == "bad_fmt":
         return f"{_t('err_bad_fmt')}{params['err']}"
+    if code == "bad_regex":
+        return f"{_t('bad_regex')}{params['err']}"
     if code == "bad_group":
         return f"{_t('err_bad_group')}{params['level']}"
     if code == "fmt_time":
@@ -977,6 +985,8 @@ def _render_core_msg(item) -> str:
         return f"{_t('skip_src_exists')}{params['src']}"
     if code == "restore_move_pre":
         return f"{_t('restore_move_pre')}{params['dst']} -> {params['src']}"
+    if code == "restore_delete_pre":
+        return f"{_t('restore_delete_pre')}{params['dst']} -> {params['src']}"
     if code == "err_restore":
         return f"{_t('err_restore')}{params['dst']} -> {params['src']} ({params['err']})"
     if code == "restore_rm_copy":
@@ -998,6 +1008,7 @@ def _render_core_msg(item) -> str:
 def _rollback_done_msg(stats: dict) -> str:
     """还原完成汇总行（i18n 拼接，避免硬编码中文）。"""
     return (f"{_t('rollback_done_pre')}{stats.get('moved', 0)}{_t('rollback_done_rm_sep')}{stats.get('removed', 0)}"
+            f"{_t('rollback_done_restore_sep')}{stats.get('restored', 0)}"
             f"{_t('rollback_done_skip_sep')}{stats.get('skipped', 0)}{_t('rollback_done_missing_sep')}{stats.get('missing', 0)}")
 
 
@@ -1813,7 +1824,7 @@ class PhotoOrganizerApp:
             "exclude_regex": self.exclude_var.get().strip(),
             "delete_duplicates": self.delete_dup_var.get(),
             "save_log": self.save_log_var.get(),
-            "log_keep_count": int(self.log_keep_var.get() or DEFAULT_LOG_KEEP),
+            "log_keep_count": _clamp_log_keep(self.log_keep_var.get()),
             "language": CURRENT_LANG,
         }
 
@@ -2174,8 +2185,12 @@ class PhotoOrganizerApp:
             messagebox.showwarning(_t("title_info"), _t("msg_need_dest"))
             return
 
+        try:
+            self._save_current_config()  # 整理前把当前界面设置持久化；配置异常时绝不进入运行态
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror(_t("title_error"), f"{_t('err_worker_crash')}{e}", parent=self.root)
+            return
         self.running = True
-        self._save_current_config()  # 整理前把当前界面设置持久化
         self.start_btn.configure(state=tk.DISABLED)
         self.dry_btn.configure(state=tk.DISABLED)
         self.status_var.set(_t("status_working"))
@@ -2240,10 +2255,7 @@ class PhotoOrganizerApp:
                      delete_duplicates=snap["delete_duplicates"],
                      actions=actions)
             if snap["save_log"]:
-                try:
-                    keep = int(snap["log_keep"] or DEFAULT_LOG_KEEP)
-                except (TypeError, ValueError):
-                    keep = 30
+                keep = _clamp_log_keep(snap["log_keep"])
                 meta = {
                     "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "mode": _t("mode_dry") if dry_run else (_t("chk_copy_mode") if snap["copy_mode"] else _t("mode_move")),
